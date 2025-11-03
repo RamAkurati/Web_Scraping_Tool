@@ -108,7 +108,7 @@ Python 3.8 or higher
 
 1. Clone the repository:
 ```bash
-git clone https://github.com/yourusername/python-web-scraping-projects.git
+git clone https://github.com/b5119/python-web-scraping-projects.git
 cd python-web-scraping-projects
 ```
 
