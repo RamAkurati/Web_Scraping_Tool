@@ -1,484 +1,433 @@
+
 """
-Enhanced Job Listings Aggregator
-Aggregate job listings from multiple job boards with advanced filtering
-Features: Multi-source scraping, smart filtering, concurrent fetching, Excel export
+Job Listings Aggregator — API-driven version
+- Uses public JSON endpoints to retrieve live job listings
+- Sources: RemoteOK API, WorkAtAStartup API (YC jobs), Greenhouse boards (example: github),
+  Arbeitnow public API
+- Features: concurrent fetching, filtering, de-duplication, CSV/JSON/Excel export
 """
 
 import requests
-from bs4 import BeautifulSoup
 import csv
 import json
-from datetime import datetime
 import time
 import re
-from concurrent.futures import ThreadPoolExecutor, as_completed
 import logging
+from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import quote_plus
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s'
-)
-logger = logging.getLogger(__name__)
-
+# Logging configuration
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+logger = logging.getLogger("JobAggregator")
 
 class JobAggregator:
-    def __init__(self, timeout=15):
+    def __init__(self, timeout: int = 15, max_workers: int = 4):
+        """
+        Initialize aggregator.
+        :param timeout: request timeout in seconds
+        :param max_workers: number of concurrent workers for fetching
+        """
         self.headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-            'Accept-Language': 'en-US,en;q=0.9',
-            'Accept-Encoding': 'gzip, deflate, br',
-            'Connection': 'keep-alive',
+            'User-Agent': ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+                           'AppleWebKit/537.36 (KHTML, like Gecko) '
+                           'Chrome/120.0.0.0 Safari/537.36'),
+            'Accept': 'application/json, text/plain, */*'
         }
-        self.jobs = []
         self.timeout = timeout
+        self.max_workers = max_workers
+        self.jobs = []
         self.sources_scraped = 0
         self.sources_failed = 0
-    
-    def clean_text(self, text):
-        """Clean and normalize text"""
+
+    # -------------------------
+    # Utilities
+    # -------------------------
+    @staticmethod
+    def clean_text(text: str) -> str:
+        """Normalize text: collapse whitespace and remove strange characters."""
         if not text:
             return ""
-        # Remove extra whitespace
-        text = re.sub(r'\s+', ' ', text).strip()
-        # Remove special characters but keep basic punctuation
-        text = re.sub(r'[^\w\s\-\.,$/()]', '', text)
+        text = re.sub(r'\s+', ' ', str(text)).strip()
+        # keep basic punctuation
+        text = re.sub(r'[^\w\s\-\.,$/():@%#&]', '', text)
         return text
-    
-    def extract_salary(self, text):
-        """Extract salary information from text"""
+
+    @staticmethod
+    def extract_salary(text: str) -> str:
+        """Try to extract simple salary patterns from a string."""
         if not text:
             return "Not specified"
-        
-        # Look for salary patterns
-        salary_patterns = [
+        patterns = [
             r'\$[\d,]+\s*-\s*\$[\d,]+',  # $50,000 - $80,000
             r'\$[\d,]+k?\s*-\s*\$[\d,]+k?',  # $50k - $80k
             r'[\d,]+\s*-\s*[\d,]+\s*USD',  # 50,000 - 80,000 USD
+            r'\b[£€]\s?[\d,]+'  # £ or € currencies
         ]
-        
-        for pattern in salary_patterns:
-            match = re.search(pattern, text, re.IGNORECASE)
-            if match:
-                return match.group()
-        
+        for p in patterns:
+            m = re.search(p, text, re.IGNORECASE)
+            if m:
+                return m.group()
         return "Not specified"
-    
-    def make_request(self, url, retries=2):
-        """Make HTTP request with retry logic"""
+
+    def make_request(self, url: str, retries: int = 2, params: dict = None, headers: dict = None):
+        """
+        Make an HTTP GET request with simple retry logic.
+        Returns requests.Response on success, raises on final failure.
+        """
+        headers_to_use = headers or self.headers
         for attempt in range(retries):
             try:
-                response = requests.get(url, headers=self.headers, timeout=self.timeout)
-                response.raise_for_status()
-                return response
+                resp = requests.get(url, headers=headers_to_use, timeout=self.timeout, params=params)
+                resp.raise_for_status()
+                return resp
             except requests.RequestException as e:
+                logger.warning(f"Request failed ({attempt + 1}/{retries}) for {url}: {e}")
                 if attempt == retries - 1:
                     raise
-                logger.warning(f"Retry {attempt + 1}/{retries} for {url}")
-                time.sleep(2)
-    
-    def scrape_remoteok(self, job_title, limit=15):
-        """Scrape jobs from RemoteOK"""
-        logger.info(f"🔍 Searching RemoteOK for '{job_title}'...")
-        
+                time.sleep(1.5)
+
+    # -------------------------
+    # Source fetchers (API-based)
+    # -------------------------
+    def scrape_remoteok(self, job_title: str, limit: int = 50):
+        """
+        Use RemoteOK public API: https://remoteok.com/api
+        The API returns a JSON array; first element may be metadata.
+        """
+        logger.info(f"🔍 Fetching RemoteOK API for '{job_title}'")
+        url = "https://remoteok.com/api"
         try:
-            # RemoteOK uses a simple URL structure
-            search_term = job_title.replace(' ', '-').lower()
-            url = f"https://remoteok.com/remote-{search_term}-jobs"
-            
-            response = self.make_request(url)
-            soup = BeautifulSoup(response.content, 'html.parser')
-            
-            # RemoteOK uses <tr> tags with class 'job'
-            job_listings = soup.find_all('tr', class_='job')[:limit]
-            
-            for job in job_listings:
-                try:
-                    position_elem = job.find('h2', itemprop='title')
-                    company_elem = job.find('h3', itemprop='name')
-                    location_elem = job.find('div', class_='location')
-                    tags = job.find_all('div', class_='tag')
-                    link_elem = job.find('a', class_='preventLink')
-                    
-                    if position_elem and company_elem:
-                        position = self.clean_text(position_elem.get_text())
-                        company = self.clean_text(company_elem.get_text())
-                        location = self.clean_text(location_elem.get_text()) if location_elem else "Remote"
-                        job_tags = ', '.join([self.clean_text(tag.get_text()) for tag in tags[:5]])
-                        link = f"https://remoteok.com{link_elem['href']}" if link_elem and link_elem.get('href') else url
-                        
-                        # Try to extract salary from tags or description
-                        salary_text = ' '.join([tag.get_text() for tag in tags])
-                        salary = self.extract_salary(salary_text)
-                        
-                        self.jobs.append({
-                            'title': position,
-                            'company': company,
-                            'location': location,
-                            'source': 'RemoteOK',
-                            'link': link,
-                            'salary': salary,
-                            'tags': job_tags,
-                            'posted_date': 'Recently',
-                            'scraped_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-                        })
-                
-                except Exception as e:
+            resp = self.make_request(url)
+            data = resp.json()
+            # data[0] usually contains metadata; actual jobs start at index 1
+            entries = data[1:] if isinstance(data, list) and len(data) > 1 else data
+            added = 0
+            for job in entries:
+                if added >= limit:
+                    break
+                title = self.clean_text(job.get('position') or job.get('title') or '')
+                if not title:
                     continue
-            
-            logger.info(f"✅ Found {len(job_listings)} jobs from RemoteOK")
-            self.sources_scraped += 1
-            
-        except Exception as e:
-            logger.error(f"❌ Error scraping RemoteOK: {e}")
-            self.sources_failed += 1
-    
-    def scrape_stackoverflow_jobs(self, job_title, limit=15):
-        """Scrape jobs from Stack Overflow Jobs RSS feed"""
-        logger.info(f"🔍 Searching Stack Overflow for '{job_title}'...")
-        
-        try:
-            # Use RSS feed for easier parsing
-            search_term = quote_plus(job_title)
-            url = f"https://stackoverflow.com/jobs/feed?q={search_term}&r=true"
-            
-            response = self.make_request(url)
-            soup = BeautifulSoup(response.content, 'xml')
-            
-            items = soup.find_all('item')[:limit]
-            
-            for item in items:
-                try:
-                    title = self.clean_text(item.find('title').get_text()) if item.find('title') else 'N/A'
-                    link = item.find('link').get_text() if item.find('link') else ''
-                    description = item.find('description').get_text() if item.find('description') else ''
-                    
-                    # Extract location from description or categories
-                    location_elem = item.find('location')
-                    location = self.clean_text(location_elem.get_text()) if location_elem else 'Remote'
-                    
-                    # Extract categories as tags
-                    categories = item.find_all('category')
-                    tags = ', '.join([cat.get_text() for cat in categories[:5]])
-                    
+                # filter by job_title keyword inclusion
+                if job_title.lower() in title.lower():
+                    company = self.clean_text(job.get('company') or '')
+                    location = self.clean_text(job.get('location') or job.get('tags') or 'Remote')
+                    link = job.get('url') or job.get('apply_url') or f"https://remoteok.com/remote-jobs/{job.get('id','')}"
+                    salary = self.clean_text(job.get('salary') or job.get('salary_raw') or '')
+                    tags = ', '.join(job.get('tags', [])) if isinstance(job.get('tags'), list) else str(job.get('tags') or '')
+                    posted = job.get('date') or job.get('created_at') or 'Recently'
                     self.jobs.append({
                         'title': title,
-                        'company': 'Various',
-                        'location': location,
-                        'source': 'Stack Overflow',
+                        'company': company or 'Unknown',
+                        'location': location or 'Remote',
+                        'source': 'RemoteOK',
                         'link': link,
-                        'salary': self.extract_salary(description),
+                        'salary': salary or self.extract_salary(tags),
                         'tags': tags,
-                        'posted_date': 'Recently',
+                        'posted_date': posted,
                         'scraped_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S')
                     })
-                
-                except Exception as e:
-                    continue
-            
-            logger.info(f"✅ Found {len(items)} jobs from Stack Overflow")
+                    added += 1
+            logger.info(f"✅ RemoteOK: added {added} jobs")
             self.sources_scraped += 1
-            
         except Exception as e:
-            logger.error(f"❌ Error scraping Stack Overflow: {e}")
+            logger.error(f"❌ RemoteOK fetch failed: {e}")
             self.sources_failed += 1
-    
-    def scrape_github_jobs(self, job_title, limit=15):
-        """Scrape jobs from GitHub Jobs-like boards"""
-        logger.info(f"🔍 Searching GitHub Careers for '{job_title}'...")
-        
+
+    def scrape_workatastartup(self, job_title: str, limit: int = 50):
+        """
+        WorkAtAStartup (Y Combinator) public JSON API:
+        https://www.workatastartup.com/api/v1/jobs
+        """
+        logger.info(f"🔍 Fetching WorkAtAStartup API for '{job_title}'")
+        url = "https://www.workatastartup.com/api/v1/jobs"
         try:
-            # GitHub's career page
-            url = "https://github.com/about/careers"
-            response = self.make_request(url)
-            soup = BeautifulSoup(response.content, 'html.parser')
-            
-            # Look for job listings
-            job_listings = soup.find_all('a', class_='Link--primary')[:limit]
-            
-            for job_link in job_listings:
-                try:
-                    title = self.clean_text(job_link.get_text())
-                    link = job_link.get('href', '')
-                    
-                    if link and not link.startswith('http'):
-                        link = f"https://github.com{link}"
-                    
-                    # Filter by job title relevance
-                    if any(keyword in title.lower() for keyword in job_title.lower().split()):
-                        self.jobs.append({
-                            'title': title,
-                            'company': 'GitHub',
-                            'location': 'Remote/Hybrid',
-                            'source': 'GitHub Careers',
-                            'link': link,
-                            'salary': 'Competitive',
-                            'tags': 'Tech, Remote',
-                            'posted_date': 'Recently',
-                            'scraped_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-                        })
-                
-                except Exception as e:
+            resp = self.make_request(url)
+            data = resp.json()
+            added = 0
+            for job in data:
+                if added >= limit:
+                    break
+                title = self.clean_text(job.get('title') or '')
+                if not title:
                     continue
-            
-            logger.info(f"✅ Scraped GitHub Careers")
+                if job_title.lower() in title.lower():
+                    company = self.clean_text(job.get('company_name') or job.get('company') or 'YC Startup')
+                    location = self.clean_text(job.get('location') or 'Remote')
+                    job_id = job.get('id') or job.get('slug') or ''
+                    link = f"https://www.workatastartup.com/jobs/{job_id}" if job_id else job.get('url') or ''
+                    salary = job.get('compensation') or ''
+                    tags = 'Startup,YC'
+                    posted = job.get('created_at') or job.get('date') or 'Recently'
+                    self.jobs.append({
+                        'title': title,
+                        'company': company,
+                        'location': location,
+                        'source': 'WorkAtAStartup',
+                        'link': link,
+                        'salary': salary if salary else 'Varies',
+                        'tags': tags,
+                        'posted_date': posted,
+                        'scraped_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                    })
+                    added += 1
+            logger.info(f"✅ WorkAtAStartup: added {added} jobs")
             self.sources_scraped += 1
-            
         except Exception as e:
-            logger.error(f"❌ Error scraping GitHub Careers: {e}")
+            logger.error(f"❌ WorkAtAStartup fetch failed: {e}")
             self.sources_failed += 1
-    
-    def scrape_ycombinator_jobs(self, job_title, limit=15):
-        """Scrape jobs from Y Combinator Work at a Startup"""
-        logger.info(f"🔍 Searching Y Combinator for '{job_title}'...")
-        
+
+    def scrape_greenhouse_board(self, company_board: str, job_title: str, limit: int = 50):
+        """
+        Generic Greenhouse boards endpoint for a given 'company_board' slug:
+        Example: https://boards-api.greenhouse.io/v1/boards/github/jobs
+        """
+        logger.info(f"🔍 Fetching Greenhouse board '{company_board}' for '{job_title}'")
+        url = f"https://boards-api.greenhouse.io/v1/boards/{company_board}/jobs"
         try:
-            url = "https://www.workatastartup.com/jobs"
-            response = self.make_request(url)
-            soup = BeautifulSoup(response.content, 'html.parser')
-            
-            # Find job listings (structure may vary)
-            job_cards = soup.find_all('div', class_='job')[:limit]
-            
-            if not job_cards:
-                # Try alternative selectors
-                job_cards = soup.find_all('a', href=re.compile(r'/jobs/'))[:limit]
-            
-            for job in job_cards:
-                try:
-                    title_elem = job.find('h3') or job.find('div', class_='title')
-                    company_elem = job.find('div', class_='company') or job.find('span', class_='company')
-                    
-                    if title_elem:
-                        title = self.clean_text(title_elem.get_text())
-                        company = self.clean_text(company_elem.get_text()) if company_elem else 'YC Startup'
-                        
-                        # Get link
-                        link_elem = job.find('a') if job.name != 'a' else job
-                        link = link_elem.get('href', '') if link_elem else ''
-                        if link and not link.startswith('http'):
-                            link = f"https://www.workatastartup.com{link}"
-                        
-                        # Filter by relevance
-                        if any(keyword in title.lower() for keyword in job_title.lower().split()):
-                            self.jobs.append({
-                                'title': title,
-                                'company': company,
-                                'location': 'Startup',
-                                'source': 'Y Combinator',
-                                'link': link or url,
-                                'salary': 'Startup Equity',
-                                'tags': 'Startup, YC',
-                                'posted_date': 'Recently',
-                                'scraped_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-                            })
-                
-                except Exception as e:
+            resp = self.make_request(url)
+            data = resp.json()
+            added = 0
+            for job in data:
+                if added >= limit:
+                    break
+                title = self.clean_text(job.get('title') or '')
+                if not title:
                     continue
-            
-            logger.info(f"✅ Scraped Y Combinator")
+                if job_title.lower() in title.lower():
+                    company = self.clean_text(job.get('departments') and company_board or company_board.capitalize())
+                    location = self.clean_text(job.get('location') or {}).get('name') if isinstance(job.get('location'), dict) else job.get('location') or 'Remote'
+                    link = job.get('absolute_url') or ''
+                    posted = job.get('updated_at') or job.get('created_at') or 'Recently'
+                    self.jobs.append({
+                        'title': title,
+                        'company': company or company_board,
+                        'location': location or 'Remote',
+                        'source': f'Greenhouse:{company_board}',
+                        'link': link,
+                        'salary': 'Competitive',
+                        'tags': ', '.join([d.get('name') for d in job.get('departments', [])]) if job.get('departments') else '',
+                        'posted_date': posted,
+                        'scraped_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                    })
+                    added += 1
+            logger.info(f"✅ Greenhouse({company_board}): added {added} jobs")
             self.sources_scraped += 1
-            
         except Exception as e:
-            logger.error(f"❌ Error scraping Y Combinator: {e}")
+            logger.error(f"❌ Greenhouse board '{company_board}' failed: {e}")
             self.sources_failed += 1
-    
-    def scrape_all_concurrent(self, job_title):
-        """Scrape all sources concurrently"""
-        logger.info(f"🚀 Starting concurrent job search for '{job_title}'...\n")
-        
-        scrapers = [
-            lambda: self.scrape_remoteok(job_title),
-            lambda: self.scrape_github_jobs(job_title),
-            lambda: self.scrape_ycombinator_jobs(job_title),
+
+    def scrape_arbeitnow(self, job_title: str, limit: int = 50):
+        """
+        Arbeitnow public job API:
+        https://www.arbeitnow.com/api/job-board-api
+        Response structure may include 'data' which is a list of jobs.
+        """
+        logger.info(f"🔍 Fetching Arbeitnow API for '{job_title}'")
+        url = "https://www.arbeitnow.com/api/job-board-api"
+        try:
+            resp = self.make_request(url)
+            data = resp.json()
+            entries = data.get('data') or data.get('jobs') or data
+            added = 0
+            for job in entries:
+                if added >= limit:
+                    break
+                title = self.clean_text(job.get('title') or '')
+                if not title:
+                    continue
+                if job_title.lower() in title.lower():
+                    company = self.clean_text(job.get('company') or '')
+                    location = self.clean_text(job.get('location') or 'Remote')
+                    link = job.get('url') or job.get('slug') or ''
+                    salary = job.get('salary') or 'Not specified'
+                    tags = ', '.join(job.get('tags')) if isinstance(job.get('tags'), list) else job.get('tags') or ''
+                    posted = job.get('created_at') or job.get('date') or 'Recently'
+                    self.jobs.append({
+                        'title': title,
+                        'company': company or 'Unknown',
+                        'location': location,
+                        'source': 'Arbeitnow',
+                        'link': link,
+                        'salary': salary,
+                        'tags': tags,
+                        'posted_date': posted,
+                        'scraped_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                    })
+                    added += 1
+            logger.info(f"✅ Arbeitnow: added {added} jobs")
+            self.sources_scraped += 1
+        except Exception as e:
+            logger.error(f"❌ Arbeitnow fetch failed: {e}")
+            self.sources_failed += 1
+
+    # -------------------------
+    # Aggregation / concurrency
+    # -------------------------
+    def scrape_all_concurrent(self, job_title: str, limit_per_source: int = 50, greenhouse_boards: list = None):
+        """
+        Launch all API fetchers concurrently. greenhouse_boards is a list of company slugs such as ['github', 'stripe'].
+        """
+        logger.info(f"🚀 Starting concurrent fetch for '{job_title}' (workers={self.max_workers})")
+        greenhouse_boards = greenhouse_boards or ['github']  # default to GitHub board as example
+
+        # Create a list of callables
+        tasks = [
+            lambda: self.scrape_remoteok(job_title, limit=limit_per_source),
+            lambda: self.scrape_workatastartup(job_title, limit=limit_per_source),
+            lambda: self.scrape_arbeitnow(job_title, limit=limit_per_source),
         ]
-        
-        with ThreadPoolExecutor(max_workers=3) as executor:
-            futures = {executor.submit(scraper): scraper for scraper in scrapers}
-            
+        # Add greenhouse board tasks
+        for board in greenhouse_boards:
+            tasks.append(lambda board=board: self.scrape_greenhouse_board(board, job_title, limit=limit_per_source))
+
+        with ThreadPoolExecutor(max_workers=self.max_workers) as ex:
+            futures = {ex.submit(task): task for task in tasks}
             for future in as_completed(futures):
                 try:
                     future.result()
                 except Exception as e:
-                    logger.error(f"❌ Scraper failed: {e}")
-    
+                    logger.error(f"❌ Task failed: {e}")
+
+    # -------------------------
+    # Post-process: dedupe/filter/sort/export
+    # -------------------------
     def remove_duplicates(self):
-        """Remove duplicate job listings"""
+        """Remove duplicates by (title, company, link)"""
         seen = set()
         unique_jobs = []
-        
         for job in self.jobs:
-            # Create a unique identifier
             identifier = (
-                job['title'].lower().strip(),
-                job['company'].lower().strip()
+                job.get('title', '').lower().strip(),
+                job.get('company', '').lower().strip(),
+                job.get('link', '').strip()
             )
-            
             if identifier not in seen:
                 seen.add(identifier)
                 unique_jobs.append(job)
-        
         duplicates_removed = len(self.jobs) - len(unique_jobs)
         self.jobs = unique_jobs
-        
-        if duplicates_removed > 0:
+        if duplicates_removed:
             logger.info(f"🧹 Removed {duplicates_removed} duplicate(s)")
-    
-    def filter_jobs(self, keyword=None, location=None, min_salary=None):
-        """Filter jobs by keyword, location, or salary"""
-        filtered = self.jobs
-        
+
+    def filter_jobs(self, keyword: str = None, location: str = None, min_salary: str = None):
+        """
+        Filter jobs by keyword in title/company/tags and by location substring.
+        Note: min_salary not parsed into numeric; left as future exercise.
+        """
+        results = self.jobs
         if keyword:
-            keyword_lower = keyword.lower()
-            filtered = [
-                job for job in filtered 
-                if keyword_lower in job['title'].lower() 
-                or keyword_lower in job['company'].lower()
-                or keyword_lower in job.get('tags', '').lower()
-            ]
-            logger.info(f"🔍 Filtered by keyword '{keyword}': {len(filtered)} jobs")
-        
+            k = keyword.lower()
+            results = [j for j in results if k in j.get('title', '').lower()
+                       or k in j.get('company', '').lower()
+                       or k in j.get('tags', '').lower()]
+            logger.info(f"🔍 Filtered by keyword '{keyword}': {len(results)} jobs")
         if location:
-            location_lower = location.lower()
-            filtered = [
-                job for job in filtered 
-                if location_lower in job['location'].lower()
-            ]
-            logger.info(f"📍 Filtered by location '{location}': {len(filtered)} jobs")
-        
-        return filtered
-    
-    def sort_jobs(self, by='company', reverse=False):
-        """Sort jobs by specified field"""
+            l = location.lower()
+            results = [j for j in results if l in j.get('location', '').lower()]
+            logger.info(f"📍 Filtered by location '{location}': {len(results)} jobs")
+        return results
+
+    def sort_jobs(self, by: str = 'company', reverse: bool = False):
+        """Sort in-place by field (default: company)."""
         try:
-            self.jobs.sort(key=lambda x: x.get(by, '').lower(), reverse=reverse)
-            logger.info(f"✅ Sorted by {by}")
+            self.jobs.sort(key=lambda x: (x.get(by) or '').lower(), reverse=reverse)
+            logger.info(f"✅ Sorted jobs by {by}")
         except Exception as e:
-            logger.error(f"❌ Error sorting: {e}")
-    
+            logger.error(f"❌ Sorting failed: {e}")
+
+    # -------------------------
+    # Output utilities
+    # -------------------------
     def get_statistics(self):
-        """Display job search statistics"""
-        print(f"\n{'='*100}")
+        """Print basic statistics to stdout."""
+        print("\n" + "="*80)
         print("📊 JOB SEARCH STATISTICS")
-        print(f"{'='*100}")
-        print(f"✅ Sources successfully scraped: {self.sources_scraped}")
+        print("="*80)
+        print(f"✅ Sources scraped successfully: {self.sources_scraped}")
         print(f"❌ Sources failed: {self.sources_failed}")
         print(f"💼 Total jobs found: {len(self.jobs)}")
-        
         if self.jobs:
-            # Jobs per source
             from collections import Counter
             source_counts = Counter(job['source'] for job in self.jobs)
-            print(f"\n📊 Jobs per source:")
-            for source, count in source_counts.most_common():
-                print(f"   • {source}: {count}")
-            
-            # Remote vs On-site
-            remote_count = sum(1 for job in self.jobs if 'remote' in job['location'].lower())
+            print("\n📊 Jobs per source:")
+            for s, c in source_counts.most_common():
+                print(f"  • {s}: {c}")
+            remote_count = sum(1 for job in self.jobs if 'remote' in job.get('location', '').lower())
             print(f"\n🏠 Remote jobs: {remote_count}/{len(self.jobs)}")
-    
-    def display_jobs(self, jobs=None, limit=None):
-        """Display job listings in terminal"""
+
+    def display_jobs(self, jobs: list = None, limit: int = None):
+        """Print job listings grouped by source to stdout."""
         jobs_to_display = jobs if jobs is not None else self.jobs
-        
         if limit:
             jobs_to_display = jobs_to_display[:limit]
-        
         if not jobs_to_display:
-            logger.warning("\n❌ No jobs found!")
+            logger.warning("❌ No jobs to display.")
             return
-        
-        print(f"\n{'='*100}")
+        print("\n" + "="*80)
         print(f"💼 JOB LISTINGS ({len(jobs_to_display)} jobs)")
-        print(f"{'='*100}\n")
-        
-        # Group by source
+        print("="*80)
         from itertools import groupby
-        sorted_jobs = sorted(jobs_to_display, key=lambda x: x['source'])
-        
-        for source, jobs in groupby(sorted_jobs, key=lambda x: x['source']):
-            jobs_list = list(jobs)
-            print(f"\n📌 {source} ({len(jobs_list)} jobs)")
-            print("-" * 100)
-            
-            for i, job in enumerate(jobs_list, 1):
-                print(f"\n{i}. {job['title']}")
-                print(f"   🏢 Company: {job['company']}")
-                print(f"   📍 Location: {job['location']}")
-                print(f"   💰 Salary: {job['salary']}")
+        sorted_jobs = sorted(jobs_to_display, key=lambda x: x.get('source', ''))
+        for source, group in groupby(sorted_jobs, key=lambda x: x.get('source', '')):
+            group_list = list(group)
+            print(f"\n📌 {source} ({len(group_list)} jobs)\n" + "-"*60)
+            for i, job in enumerate(group_list, 1):
+                print(f"{i}. {job.get('title')}")
+                print(f"   🏢 Company: {job.get('company')}")
+                print(f"   📍 Location: {job.get('location')}")
+                print(f"   💰 Salary: {job.get('salary')}")
                 if job.get('tags'):
-                    print(f"   🏷️  Tags: {job['tags']}")
-                print(f"   🔗 {job['link']}")
-    
-    def save_to_csv(self, filename='job_listings.csv'):
-        """Save jobs to CSV file"""
+                    print(f"   🏷️  Tags: {job.get('tags')}")
+                print(f"   🔗 {job.get('link')}\n")
+
+    def save_to_csv(self, filename: str = 'job_listings.csv'):
         if not self.jobs:
-            logger.warning("❌ No jobs to save!")
+            logger.warning("❌ No jobs to save")
             return
-        
+        fieldnames = ['#', 'title', 'company', 'location', 'salary', 'tags', 'posted_date', 'source', 'link', 'scraped_at']
         try:
-            fieldnames = ['#', 'title', 'company', 'location', 'salary', 'tags',
-                         'posted_date', 'source', 'link', 'scraped_at']
-            
-            with open(filename, 'w', newline='', encoding='utf-8-sig') as file:
-                writer = csv.DictWriter(file, fieldnames=fieldnames, extrasaction='ignore')
+            with open(filename, 'w', newline='', encoding='utf-8-sig') as f:
+                writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction='ignore')
                 writer.writeheader()
-                
                 for idx, job in enumerate(self.jobs, 1):
-                    job['#'] = idx
-                    writer.writerow(job)
-            
+                    row = job.copy()
+                    row['#'] = idx
+                    writer.writerow(row)
             logger.info(f"✅ Saved {len(self.jobs)} jobs to {filename}")
-            
         except Exception as e:
-            logger.error(f"❌ Error saving to CSV: {e}")
-    
-    def save_to_json(self, filename='job_listings.json'):
-        """Save jobs to JSON file"""
+            logger.error(f"❌ CSV save failed: {e}")
+
+    def save_to_json(self, filename: str = 'job_listings.json'):
         if not self.jobs:
-            logger.warning("❌ No jobs to save!")
+            logger.warning("❌ No jobs to save")
             return
-        
         try:
-            with open(filename, 'w', encoding='utf-8') as file:
-                json.dump(self.jobs, file, indent=2, ensure_ascii=False)
-            
+            with open(filename, 'w', encoding='utf-8') as f:
+                json.dump(self.jobs, f, indent=2, ensure_ascii=False)
             logger.info(f"✅ Saved {len(self.jobs)} jobs to {filename}")
-            
         except Exception as e:
-            logger.error(f"❌ Error saving to JSON: {e}")
-    
-    def save_to_excel(self, filename='job_listings.xlsx'):
-        """Save jobs to Excel with formatting"""
+            logger.error(f"❌ JSON save failed: {e}")
+
+    def save_to_excel(self, filename: str = 'job_listings.xlsx'):
         if not self.jobs:
-            logger.warning("❌ No jobs to save!")
+            logger.warning("❌ No jobs to save")
             return
-        
         try:
             import openpyxl
             from openpyxl.styles import Font, PatternFill, Alignment
-            
             wb = openpyxl.Workbook()
             ws = wb.active
             ws.title = "Job Listings"
-            
-            # Headers
-            headers = ['#', 'Title', 'Company', 'Location', 'Salary', 'Tags', 
-                      'Posted Date', 'Source', 'Link', 'Scraped At']
+            headers = ['#', 'Title', 'Company', 'Location', 'Salary', 'Tags', 'Posted Date', 'Source', 'Link', 'Scraped At']
             ws.append(headers)
-            
-            # Style header
             header_fill = PatternFill(start_color="4472C4", end_color="4472C4", fill_type="solid")
             header_font = Font(bold=True, color="FFFFFF", size=11)
-            
             for cell in ws[1]:
                 cell.fill = header_fill
                 cell.font = header_font
-                cell.alignment = Alignment(horizontal='center', vertical='center')
-            
-            # Add data
+                cell.alignment = Alignment(horizontal='center')
             for idx, job in enumerate(self.jobs, 1):
                 ws.append([
                     idx,
@@ -492,108 +441,642 @@ class JobAggregator:
                     job.get('link', ''),
                     job.get('scraped_at', '')
                 ])
-                
-                # Make links clickable
                 link_cell = ws.cell(row=idx+1, column=9)
-                link_cell.hyperlink = job.get('link', '')
-                link_cell.font = Font(color="0563C1", underline="single")
-            
-            # Adjust columns
+                if job.get('link'):
+                    link_cell.hyperlink = job.get('link')
+                    link_cell.font = Font(color="0563C1", underline="single")
+            # Adjust widths
             ws.column_dimensions['A'].width = 5
-            ws.column_dimensions['B'].width = 50
+            ws.column_dimensions['B'].width = 40
             ws.column_dimensions['C'].width = 25
             ws.column_dimensions['D'].width = 20
-            ws.column_dimensions['E'].width = 20
+            ws.column_dimensions['E'].width = 18
             ws.column_dimensions['F'].width = 30
-            ws.column_dimensions['G'].width = 15
-            ws.column_dimensions['H'].width = 20
-            ws.column_dimensions['I'].width = 50
-            ws.column_dimensions['J'].width = 20
-            
-            # Add filters
-            ws.auto_filter.ref = f"A1:J{len(self.jobs)+1}"
             ws.freeze_panes = "A2"
-            
+            ws.auto_filter.ref = f"A1:J{len(self.jobs) + 1}"
             wb.save(filename)
             logger.info(f"✅ Saved {len(self.jobs)} jobs to {filename} (Excel)")
-            
         except ImportError:
-            logger.warning("⚠️  openpyxl not installed. Install with: pip install openpyxl")
+            logger.warning("⚠️ openpyxl not installed. Install with: pip install openpyxl")
         except Exception as e:
-            logger.error(f"❌ Error saving to Excel: {e}")
-    
-    def search(self, job_title, location=None):
-        """Main search function"""
-        start_time = time.time()
-        
-        # Scrape all sources
-        self.scrape_all_concurrent(job_title)
-        
-        # Clean up
+            logger.error(f"❌ Excel save failed: {e}")
+
+    # -------------------------
+    # Single-entry API search wrapper
+    # -------------------------
+    def search(self, job_title: str, location: str = None, greenhouse_boards: list = None, limit_per_source: int = 50):
+        """
+        Execute a search across configured APIs.
+        :param job_title: search keyword (case-insensitive substring match)
+        :param location: optional location filter (applied after aggregation)
+        :param greenhouse_boards: list of greenhouse company slugs to include
+        :param limit_per_source: max jobs to collect per source
+        :return: list of job dicts
+        """
+        start = time.time()
+        # reset state
+        self.jobs = []
+        self.sources_scraped = 0
+        self.sources_failed = 0
+
+        # Scrape concurrently
+        self.scrape_all_concurrent(job_title, limit_per_source, greenhouse_boards)
+
+        # Post-processing
         self.remove_duplicates()
         self.sort_jobs(by='company')
-        
-        # Apply filters
+
+        filtered = self.jobs
         if location:
             filtered = self.filter_jobs(location=location)
-            return filtered
-        
-        elapsed_time = time.time() - start_time
-        logger.info(f"\n⏱️  Search completed in {elapsed_time:.2f} seconds")
-        
-        return self.jobs
+        elapsed = time.time() - start
+        logger.info(f"⏱️ Search completed in {elapsed:.2f}s")
+        return filtered
 
-
+# -------------------------
+# CLI runner
+# -------------------------
 def main():
-    print("💼 Enhanced Job Listings Aggregator")
-    print("="*60)
-    
-    # Initialize aggregator
+    print("💼 Enhanced Job Listings Aggregator (API-driven)")
+    print("="*70)
     aggregator = JobAggregator()
-    
-    # Get search criteria
-    job_title = input("\n🔍 Enter job title to search: ").strip()
+
+    job_title = input("\n🔍 Enter job title to search (default: 'software engineer'): ").strip()
     if not job_title:
         job_title = "software engineer"
-        print(f"Using default: {job_title}")
-    
-    location = input("📍 Enter location filter (or press Enter for all): ").strip()
-    
-    # Search jobs
-    results = aggregator.search(job_title, location if location else None)
-    
-    # Show statistics
-    aggregator.get_statistics()
-    
-    # Display results
-    print("\n" + "="*60)
-    display_choice = input("\n📺 Display all jobs? (y/n): ").strip().lower()
-    if display_choice == 'y':
-        aggregator.display_jobs()
-    
-    # Export options
-    print("\n💾 Export Options:")
-    print("1. Save to CSV")
-    print("2. Save to JSON")
-    print("3. Save to Excel (requires openpyxl)")
-    print("4. Save all formats")
-    print("5. Skip")
-    
-    export_choice = input("\nChoose export option (1-5): ").strip()
-    
-    if export_choice == '1':
-        aggregator.save_to_csv()
-    elif export_choice == '2':
-        aggregator.save_to_json()
-    elif export_choice == '3':
-        aggregator.save_to_excel()
-    elif export_choice == '4':
-        aggregator.save_to_csv()
-        aggregator.save_to_json()
-        aggregator.save_to_excel()
-    
-    print("\n✨ Job search completed!")
+        print(f"Using default job title: {job_title}")
 
+    location = input("📍 Enter location filter (or press Enter for any): ").strip() or None
+
+    # Optionally allow user to query extra greenhouse boards
+    board_input = input("🏷️  Enter comma-separated Greenhouse boards to include (e.g., 'github,stripe') or press Enter to use 'github': ").strip()
+    greenhouse_boards = [b.strip() for b in board_input.split(',') if b.strip()] if board_input else ['github']
+
+    print("\n🚀 Searching... (this may take a few seconds)")
+    results = aggregator.search(job_title, location=location, greenhouse_boards=greenhouse_boards, limit_per_source=50)
+
+    # Show stats and results
+    aggregator.get_statistics()
+
+    show = input("\n📺 Display jobs now? (y/N): ").strip().lower()
+    if show == 'y':
+        aggregator.display_jobs(results, limit=200)
+
+    print("\n💾 Export options:\n1) CSV\n2) JSON\n3) Excel (openpyxl)\n4) All\n5) Skip")
+    choice = input("Choose (1-5): ").strip()
+    if choice == '1':
+        aggregator.save_to_csv()
+    elif choice == '2':
+        aggregator.save_to_json()
+    elif choice == '3':
+        aggregator.save_to_excel()
+    elif choice == '4':
+        aggregator.save_to_csv()
+        aggregator.save_to_json()
+        aggregator.save_to_excel()
+
+    print("\n✨ Done. Good hunting, Kenpachi Zaraki ⚔️")
+
+if __name__ == "__main__":
+    main()
+#!/usr/bin/env python3
+"""
+Enhanced Job Listings Aggregator — API-driven version
+- Uses public JSON endpoints to retrieve live job listings
+- Sources: RemoteOK API, WorkAtAStartup API (YC jobs), Greenhouse boards (example: github),
+  Arbeitnow public API
+- Features: concurrent fetching, filtering, de-duplication, CSV/JSON/Excel export
+"""
+
+import requests
+import csv
+import json
+import time
+import re
+import logging
+from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from urllib.parse import quote_plus
+
+# Logging configuration
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+logger = logging.getLogger("JobAggregator")
+
+class JobAggregator:
+    def __init__(self, timeout: int = 15, max_workers: int = 4):
+        """
+        Initialize aggregator.
+        :param timeout: request timeout in seconds
+        :param max_workers: number of concurrent workers for fetching
+        """
+        self.headers = {
+            'User-Agent': ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+                           'AppleWebKit/537.36 (KHTML, like Gecko) '
+                           'Chrome/120.0.0.0 Safari/537.36'),
+            'Accept': 'application/json, text/plain, */*'
+        }
+        self.timeout = timeout
+        self.max_workers = max_workers
+        self.jobs = []
+        self.sources_scraped = 0
+        self.sources_failed = 0
+
+    # -------------------------
+    # Utilities
+    # -------------------------
+    @staticmethod
+    def clean_text(text: str) -> str:
+        """Normalize text: collapse whitespace and remove strange characters."""
+        if not text:
+            return ""
+        text = re.sub(r'\s+', ' ', str(text)).strip()
+        # keep basic punctuation
+        text = re.sub(r'[^\w\s\-\.,$/():@%#&]', '', text)
+        return text
+
+    @staticmethod
+    def extract_salary(text: str) -> str:
+        """Try to extract simple salary patterns from a string."""
+        if not text:
+            return "Not specified"
+        patterns = [
+            r'\$[\d,]+\s*-\s*\$[\d,]+',  # $50,000 - $80,000
+            r'\$[\d,]+k?\s*-\s*\$[\d,]+k?',  # $50k - $80k
+            r'[\d,]+\s*-\s*[\d,]+\s*USD',  # 50,000 - 80,000 USD
+            r'\b[£€]\s?[\d,]+'  # £ or € currencies
+        ]
+        for p in patterns:
+            m = re.search(p, text, re.IGNORECASE)
+            if m:
+                return m.group()
+        return "Not specified"
+
+    def make_request(self, url: str, retries: int = 2, params: dict = None, headers: dict = None):
+        """
+        Make an HTTP GET request with simple retry logic.
+        Returns requests.Response on success, raises on final failure.
+        """
+        headers_to_use = headers or self.headers
+        for attempt in range(retries):
+            try:
+                resp = requests.get(url, headers=headers_to_use, timeout=self.timeout, params=params)
+                resp.raise_for_status()
+                return resp
+            except requests.RequestException as e:
+                logger.warning(f"Request failed ({attempt + 1}/{retries}) for {url}: {e}")
+                if attempt == retries - 1:
+                    raise
+                time.sleep(1.5)
+
+    # -------------------------
+    # Source fetchers (API-based)
+    # -------------------------
+    def scrape_remoteok(self, job_title: str, limit: int = 50):
+        """
+        Use RemoteOK public API: https://remoteok.com/api
+        The API returns a JSON array; first element may be metadata.
+        """
+        logger.info(f"🔍 Fetching RemoteOK API for '{job_title}'")
+        url = "https://remoteok.com/api"
+        try:
+            resp = self.make_request(url)
+            data = resp.json()
+            # data[0] usually contains metadata; actual jobs start at index 1
+            entries = data[1:] if isinstance(data, list) and len(data) > 1 else data
+            added = 0
+            for job in entries:
+                if added >= limit:
+                    break
+                title = self.clean_text(job.get('position') or job.get('title') or '')
+                if not title:
+                    continue
+                # filter by job_title keyword inclusion
+                if job_title.lower() in title.lower():
+                    company = self.clean_text(job.get('company') or '')
+                    location = self.clean_text(job.get('location') or job.get('tags') or 'Remote')
+                    link = job.get('url') or job.get('apply_url') or f"https://remoteok.com/remote-jobs/{job.get('id','')}"
+                    salary = self.clean_text(job.get('salary') or job.get('salary_raw') or '')
+                    tags = ', '.join(job.get('tags', [])) if isinstance(job.get('tags'), list) else str(job.get('tags') or '')
+                    posted = job.get('date') or job.get('created_at') or 'Recently'
+                    self.jobs.append({
+                        'title': title,
+                        'company': company or 'Unknown',
+                        'location': location or 'Remote',
+                        'source': 'RemoteOK',
+                        'link': link,
+                        'salary': salary or self.extract_salary(tags),
+                        'tags': tags,
+                        'posted_date': posted,
+                        'scraped_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                    })
+                    added += 1
+            logger.info(f"✅ RemoteOK: added {added} jobs")
+            self.sources_scraped += 1
+        except Exception as e:
+            logger.error(f"❌ RemoteOK fetch failed: {e}")
+            self.sources_failed += 1
+
+    def scrape_workatastartup(self, job_title: str, limit: int = 50):
+        """
+        WorkAtAStartup (Y Combinator) public JSON API:
+        https://www.workatastartup.com/api/v1/jobs
+        """
+        logger.info(f"🔍 Fetching WorkAtAStartup API for '{job_title}'")
+        url = "https://www.workatastartup.com/api/v1/jobs"
+        try:
+            resp = self.make_request(url)
+            data = resp.json()
+            added = 0
+            for job in data:
+                if added >= limit:
+                    break
+                title = self.clean_text(job.get('title') or '')
+                if not title:
+                    continue
+                if job_title.lower() in title.lower():
+                    company = self.clean_text(job.get('company_name') or job.get('company') or 'YC Startup')
+                    location = self.clean_text(job.get('location') or 'Remote')
+                    job_id = job.get('id') or job.get('slug') or ''
+                    link = f"https://www.workatastartup.com/jobs/{job_id}" if job_id else job.get('url') or ''
+                    salary = job.get('compensation') or ''
+                    tags = 'Startup,YC'
+                    posted = job.get('created_at') or job.get('date') or 'Recently'
+                    self.jobs.append({
+                        'title': title,
+                        'company': company,
+                        'location': location,
+                        'source': 'WorkAtAStartup',
+                        'link': link,
+                        'salary': salary if salary else 'Varies',
+                        'tags': tags,
+                        'posted_date': posted,
+                        'scraped_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                    })
+                    added += 1
+            logger.info(f"✅ WorkAtAStartup: added {added} jobs")
+            self.sources_scraped += 1
+        except Exception as e:
+            logger.error(f"❌ WorkAtAStartup fetch failed: {e}")
+            self.sources_failed += 1
+
+    def scrape_greenhouse_board(self, company_board: str, job_title: str, limit: int = 50):
+        """
+        Generic Greenhouse boards endpoint for a given 'company_board' slug:
+        Example: https://boards-api.greenhouse.io/v1/boards/github/jobs
+        """
+        logger.info(f"🔍 Fetching Greenhouse board '{company_board}' for '{job_title}'")
+        url = f"https://boards-api.greenhouse.io/v1/boards/{company_board}/jobs"
+        try:
+            resp = self.make_request(url)
+            data = resp.json()
+            added = 0
+            for job in data:
+                if added >= limit:
+                    break
+                title = self.clean_text(job.get('title') or '')
+                if not title:
+                    continue
+                if job_title.lower() in title.lower():
+                    company = self.clean_text(job.get('departments') and company_board or company_board.capitalize())
+                    location = self.clean_text(job.get('location') or {}).get('name') if isinstance(job.get('location'), dict) else job.get('location') or 'Remote'
+                    link = job.get('absolute_url') or ''
+                    posted = job.get('updated_at') or job.get('created_at') or 'Recently'
+                    self.jobs.append({
+                        'title': title,
+                        'company': company or company_board,
+                        'location': location or 'Remote',
+                        'source': f'Greenhouse:{company_board}',
+                        'link': link,
+                        'salary': 'Competitive',
+                        'tags': ', '.join([d.get('name') for d in job.get('departments', [])]) if job.get('departments') else '',
+                        'posted_date': posted,
+                        'scraped_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                    })
+                    added += 1
+            logger.info(f"✅ Greenhouse({company_board}): added {added} jobs")
+            self.sources_scraped += 1
+        except Exception as e:
+            logger.error(f"❌ Greenhouse board '{company_board}' failed: {e}")
+            self.sources_failed += 1
+
+    def scrape_arbeitnow(self, job_title: str, limit: int = 50):
+        """
+        Arbeitnow public job API:
+        https://www.arbeitnow.com/api/job-board-api
+        Response structure may include 'data' which is a list of jobs.
+        """
+        logger.info(f"🔍 Fetching Arbeitnow API for '{job_title}'")
+        url = "https://www.arbeitnow.com/api/job-board-api"
+        try:
+            resp = self.make_request(url)
+            data = resp.json()
+            entries = data.get('data') or data.get('jobs') or data
+            added = 0
+            for job in entries:
+                if added >= limit:
+                    break
+                title = self.clean_text(job.get('title') or '')
+                if not title:
+                    continue
+                if job_title.lower() in title.lower():
+                    company = self.clean_text(job.get('company') or '')
+                    location = self.clean_text(job.get('location') or 'Remote')
+                    link = job.get('url') or job.get('slug') or ''
+                    salary = job.get('salary') or 'Not specified'
+                    tags = ', '.join(job.get('tags')) if isinstance(job.get('tags'), list) else job.get('tags') or ''
+                    posted = job.get('created_at') or job.get('date') or 'Recently'
+                    self.jobs.append({
+                        'title': title,
+                        'company': company or 'Unknown',
+                        'location': location,
+                        'source': 'Arbeitnow',
+                        'link': link,
+                        'salary': salary,
+                        'tags': tags,
+                        'posted_date': posted,
+                        'scraped_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                    })
+                    added += 1
+            logger.info(f"✅ Arbeitnow: added {added} jobs")
+            self.sources_scraped += 1
+        except Exception as e:
+            logger.error(f"❌ Arbeitnow fetch failed: {e}")
+            self.sources_failed += 1
+
+    # -------------------------
+    # Aggregation / concurrency
+    # -------------------------
+    def scrape_all_concurrent(self, job_title: str, limit_per_source: int = 50, greenhouse_boards: list = None):
+        """
+        Launch all API fetchers concurrently. greenhouse_boards is a list of company slugs such as ['github', 'stripe'].
+        """
+        logger.info(f"🚀 Starting concurrent fetch for '{job_title}' (workers={self.max_workers})")
+        greenhouse_boards = greenhouse_boards or ['github']  # default to GitHub board as example
+
+        # Create a list of callables
+        tasks = [
+            lambda: self.scrape_remoteok(job_title, limit=limit_per_source),
+            lambda: self.scrape_workatastartup(job_title, limit=limit_per_source),
+            lambda: self.scrape_arbeitnow(job_title, limit=limit_per_source),
+        ]
+        # Add greenhouse board tasks
+        for board in greenhouse_boards:
+            tasks.append(lambda board=board: self.scrape_greenhouse_board(board, job_title, limit=limit_per_source))
+
+        with ThreadPoolExecutor(max_workers=self.max_workers) as ex:
+            futures = {ex.submit(task): task for task in tasks}
+            for future in as_completed(futures):
+                try:
+                    future.result()
+                except Exception as e:
+                    logger.error(f"❌ Task failed: {e}")
+
+    # -------------------------
+    # Post-process: dedupe/filter/sort/export
+    # -------------------------
+    def remove_duplicates(self):
+        """Remove duplicates by (title, company, link)"""
+        seen = set()
+        unique_jobs = []
+        for job in self.jobs:
+            identifier = (
+                job.get('title', '').lower().strip(),
+                job.get('company', '').lower().strip(),
+                job.get('link', '').strip()
+            )
+            if identifier not in seen:
+                seen.add(identifier)
+                unique_jobs.append(job)
+        duplicates_removed = len(self.jobs) - len(unique_jobs)
+        self.jobs = unique_jobs
+        if duplicates_removed:
+            logger.info(f"🧹 Removed {duplicates_removed} duplicate(s)")
+
+    def filter_jobs(self, keyword: str = None, location: str = None, min_salary: str = None):
+        """
+        Filter jobs by keyword in title/company/tags and by location substring.
+        Note: min_salary not parsed into numeric; left as future exercise.
+        """
+        results = self.jobs
+        if keyword:
+            k = keyword.lower()
+            results = [j for j in results if k in j.get('title', '').lower()
+                       or k in j.get('company', '').lower()
+                       or k in j.get('tags', '').lower()]
+            logger.info(f"🔍 Filtered by keyword '{keyword}': {len(results)} jobs")
+        if location:
+            l = location.lower()
+            results = [j for j in results if l in j.get('location', '').lower()]
+            logger.info(f"📍 Filtered by location '{location}': {len(results)} jobs")
+        return results
+
+    def sort_jobs(self, by: str = 'company', reverse: bool = False):
+        """Sort in-place by field (default: company)."""
+        try:
+            self.jobs.sort(key=lambda x: (x.get(by) or '').lower(), reverse=reverse)
+            logger.info(f"✅ Sorted jobs by {by}")
+        except Exception as e:
+            logger.error(f"❌ Sorting failed: {e}")
+
+    # -------------------------
+    # Output utilities
+    # -------------------------
+    def get_statistics(self):
+        """Print basic statistics to stdout."""
+        print("\n" + "="*80)
+        print("📊 JOB SEARCH STATISTICS")
+        print("="*80)
+        print(f"✅ Sources scraped successfully: {self.sources_scraped}")
+        print(f"❌ Sources failed: {self.sources_failed}")
+        print(f"💼 Total jobs found: {len(self.jobs)}")
+        if self.jobs:
+            from collections import Counter
+            source_counts = Counter(job['source'] for job in self.jobs)
+            print("\n📊 Jobs per source:")
+            for s, c in source_counts.most_common():
+                print(f"  • {s}: {c}")
+            remote_count = sum(1 for job in self.jobs if 'remote' in job.get('location', '').lower())
+            print(f"\n🏠 Remote jobs: {remote_count}/{len(self.jobs)}")
+
+    def display_jobs(self, jobs: list = None, limit: int = None):
+        """Print job listings grouped by source to stdout."""
+        jobs_to_display = jobs if jobs is not None else self.jobs
+        if limit:
+            jobs_to_display = jobs_to_display[:limit]
+        if not jobs_to_display:
+            logger.warning("❌ No jobs to display.")
+            return
+        print("\n" + "="*80)
+        print(f"💼 JOB LISTINGS ({len(jobs_to_display)} jobs)")
+        print("="*80)
+        from itertools import groupby
+        sorted_jobs = sorted(jobs_to_display, key=lambda x: x.get('source', ''))
+        for source, group in groupby(sorted_jobs, key=lambda x: x.get('source', '')):
+            group_list = list(group)
+            print(f"\n📌 {source} ({len(group_list)} jobs)\n" + "-"*60)
+            for i, job in enumerate(group_list, 1):
+                print(f"{i}. {job.get('title')}")
+                print(f"   🏢 Company: {job.get('company')}")
+                print(f"   📍 Location: {job.get('location')}")
+                print(f"   💰 Salary: {job.get('salary')}")
+                if job.get('tags'):
+                    print(f"   🏷️  Tags: {job.get('tags')}")
+                print(f"   🔗 {job.get('link')}\n")
+
+    def save_to_csv(self, filename: str = 'job_listings.csv'):
+        if not self.jobs:
+            logger.warning("❌ No jobs to save")
+            return
+        fieldnames = ['#', 'title', 'company', 'location', 'salary', 'tags', 'posted_date', 'source', 'link', 'scraped_at']
+        try:
+            with open(filename, 'w', newline='', encoding='utf-8-sig') as f:
+                writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction='ignore')
+                writer.writeheader()
+                for idx, job in enumerate(self.jobs, 1):
+                    row = job.copy()
+                    row['#'] = idx
+                    writer.writerow(row)
+            logger.info(f"✅ Saved {len(self.jobs)} jobs to {filename}")
+        except Exception as e:
+            logger.error(f"❌ CSV save failed: {e}")
+
+    def save_to_json(self, filename: str = 'job_listings.json'):
+        if not self.jobs:
+            logger.warning("❌ No jobs to save")
+            return
+        try:
+            with open(filename, 'w', encoding='utf-8') as f:
+                json.dump(self.jobs, f, indent=2, ensure_ascii=False)
+            logger.info(f"✅ Saved {len(self.jobs)} jobs to {filename}")
+        except Exception as e:
+            logger.error(f"❌ JSON save failed: {e}")
+
+    def save_to_excel(self, filename: str = 'job_listings.xlsx'):
+        if not self.jobs:
+            logger.warning("❌ No jobs to save")
+            return
+        try:
+            import openpyxl
+            from openpyxl.styles import Font, PatternFill, Alignment
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.title = "Job Listings"
+            headers = ['#', 'Title', 'Company', 'Location', 'Salary', 'Tags', 'Posted Date', 'Source', 'Link', 'Scraped At']
+            ws.append(headers)
+            header_fill = PatternFill(start_color="4472C4", end_color="4472C4", fill_type="solid")
+            header_font = Font(bold=True, color="FFFFFF", size=11)
+            for cell in ws[1]:
+                cell.fill = header_fill
+                cell.font = header_font
+                cell.alignment = Alignment(horizontal='center')
+            for idx, job in enumerate(self.jobs, 1):
+                ws.append([
+                    idx,
+                    job.get('title', ''),
+                    job.get('company', ''),
+                    job.get('location', ''),
+                    job.get('salary', ''),
+                    job.get('tags', ''),
+                    job.get('posted_date', ''),
+                    job.get('source', ''),
+                    job.get('link', ''),
+                    job.get('scraped_at', '')
+                ])
+                link_cell = ws.cell(row=idx+1, column=9)
+                if job.get('link'):
+                    link_cell.hyperlink = job.get('link')
+                    link_cell.font = Font(color="0563C1", underline="single")
+            # Adjust widths
+            ws.column_dimensions['A'].width = 5
+            ws.column_dimensions['B'].width = 40
+            ws.column_dimensions['C'].width = 25
+            ws.column_dimensions['D'].width = 20
+            ws.column_dimensions['E'].width = 18
+            ws.column_dimensions['F'].width = 30
+            ws.freeze_panes = "A2"
+            ws.auto_filter.ref = f"A1:J{len(self.jobs) + 1}"
+            wb.save(filename)
+            logger.info(f"✅ Saved {len(self.jobs)} jobs to {filename} (Excel)")
+        except ImportError:
+            logger.warning("⚠️ openpyxl not installed. Install with: pip install openpyxl")
+        except Exception as e:
+            logger.error(f"❌ Excel save failed: {e}")
+
+    # -------------------------
+    # Single-entry API search wrapper
+    # -------------------------
+    def search(self, job_title: str, location: str = None, greenhouse_boards: list = None, limit_per_source: int = 50):
+        """
+        Execute a search across configured APIs.
+        :param job_title: search keyword (case-insensitive substring match)
+        :param location: optional location filter (applied after aggregation)
+        :param greenhouse_boards: list of greenhouse company slugs to include
+        :param limit_per_source: max jobs to collect per source
+        :return: list of job dicts
+        """
+        start = time.time()
+        # reset state
+        self.jobs = []
+        self.sources_scraped = 0
+        self.sources_failed = 0
+
+        # Scrape concurrently
+        self.scrape_all_concurrent(job_title, limit_per_source, greenhouse_boards)
+
+        # Post-processing
+        self.remove_duplicates()
+        self.sort_jobs(by='company')
+
+        filtered = self.jobs
+        if location:
+            filtered = self.filter_jobs(location=location)
+        elapsed = time.time() - start
+        logger.info(f"⏱️ Search completed in {elapsed:.2f}s")
+        return filtered
+
+# -------------------------
+# CLI runner
+# -------------------------
+def main():
+    print("💼 Enhanced Job Listings Aggregator (API-driven)")
+    print("="*70)
+    aggregator = JobAggregator()
+
+    job_title = input("\n🔍 Enter job title to search (default: 'software engineer'): ").strip()
+    if not job_title:
+        job_title = "software engineer"
+        print(f"Using default job title: {job_title}")
+
+    location = input("📍 Enter location filter (or press Enter for any): ").strip() or None
+
+    # Optionally allow user to query extra greenhouse boards
+    board_input = input("🏷️  Enter comma-separated Greenhouse boards to include (e.g., 'github,stripe') or press Enter to use 'github': ").strip()
+    greenhouse_boards = [b.strip() for b in board_input.split(',') if b.strip()] if board_input else ['github']
+
+    print("\n🚀 Searching... (this may take a few seconds)")
+    results = aggregator.search(job_title, location=location, greenhouse_boards=greenhouse_boards, limit_per_source=50)
+
+    # Show stats and results
+    aggregator.get_statistics()
+
+    show = input("\n📺 Display jobs now? (y/N): ").strip().lower()
+    if show == 'y':
+        aggregator.display_jobs(results, limit=200)
+
+    print("\n💾 Export options:\n1) CSV\n2) JSON\n3) Excel (openpyxl)\n4) All\n5) Skip")
+    choice = input("Choose (1-5): ").strip()
+    if choice == '1':
+        aggregator.save_to_csv()
+    elif choice == '2':
+        aggregator.save_to_json()
+    elif choice == '3':
+        aggregator.save_to_excel()
+    elif choice == '4':
+        aggregator.save_to_csv()
+        aggregator.save_to_json()
+        aggregator.save_to_excel()
+
+    print("\n✨ Done. Good hunting.")
 
 if __name__ == "__main__":
     main()
