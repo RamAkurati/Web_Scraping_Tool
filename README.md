@@ -1,3 +1,6 @@
+> **My Customized Version:** Forked from `b5119/python-web-scraping-projects` to learn Python automation and build custom web scrapers.
+
+
 # Python Web Scraping & Data Extraction Projects
 
 A comprehensive collection of web scraping projects using Python, focusing on data extraction, automation, and practical real-world applications.
